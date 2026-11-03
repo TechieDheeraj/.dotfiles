@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Offline CLI/handoff regression tests. Never build, install, or contact Herdr.
+
+Run: python3 -m unittest discover -s omarchy/system/tests -v
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "herdr-fork.sh"
+SOURCE = SCRIPT.read_text()
+# Load the real argument parser and functions, but never the install/status flow.
+FUNCTIONS = SOURCE.split("# --- status ", 1)[0]
+
+MOCK_HERDR = r'''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+config = json.loads(os.environ["TEST_HERDR_CONFIG"])
+selected = None
+if args[:1] == ["--session"]:
+    selected, args = args[1], args[2:]
+target = selected or os.environ.get("HERDR_SESSION", "default")
+with open(os.environ["TEST_HERDR_CALLS"], "a") as log:
+    log.write(json.dumps({"args": sys.argv[1:], "target": target,
+        "env": {key: os.environ.get(key) for key in
+            ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH")}}) + "\n")
+sessions = config.get("sessions", [{"name": "default", "running": True}])
+if args == ["session", "list", "--json"]:
+    if config.get("list_failure"):
+        sys.exit("session discovery failed")
+    print(config.get("raw_list", json.dumps({"sessions": sessions})))
+elif args == ["api", "schema", "--json"]:
+    if config.get("schema_failure"):
+        sys.exit(1)
+    print(json.dumps({"protocol": 99}))
+elif args == ["status", "server"]:
+    if target in config.get("status_failure", []):
+        sys.exit("status unavailable")
+    transferred = Path(os.environ["TEST_HERDR_TRANSFERRED"])
+    done = transferred.read_text().splitlines() if transferred.exists() else []
+    if target in done and target in config.get("confirmation_failure", []):
+        sys.exit("replacement status unavailable")
+    running = any(s["name"] == target and s["running"] for s in sessions)
+    if running:
+        print("status: running\nversion: fork-test")
+    else:
+        print("status: not running")
+elif args[:2] == ["server", "live-handoff"]:
+    if target in config.get("handoff_failure", []):
+        sys.exit("simulated handoff failure")
+    with open(os.environ["TEST_HERDR_TRANSFERRED"], "a") as state:
+        state.write(target + "\n")
+    print("live handoff complete")
+elif args == ["--version"]:
+    print("herdr fork-test")
+else:
+    sys.exit("UNEXPECTED COMMAND: " + repr(args))
+'''
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="herdr-fork-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "install with spaces"
+        self.bin.mkdir()
+        fake = self.bin / "herdr"
+        fake.write_text("#!" + sys.executable + "\n" + MOCK_HERDR)
+        fake.chmod(0o755)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        (self.tools / "python3").symlink_to(sys.executable)
+        self.log = self.root / "calls.jsonl"
+        self.env = dict(os.environ)
+        for key in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH",
+                    "BASH_ENV", "ENV", "HERDR_INSTALL_DIR"):
+            self.env.pop(key, None)
+        self.env.update({
+            "PATH": str(self.tools) + ":/usr/bin:/bin",
+            "HERDR_INSTALL_DIR": str(self.bin),
+            "TEST_HERDR_CALLS": str(self.log),
+            "TEST_HERDR_TRANSFERRED": str(self.root / "transferred"),
+        })
+
+    def run_script(self, args, config=None, env=None, os_name="Darwin", tail=None):
+        run_env = dict(self.env)
+        run_env["TEST_HERDR_CONFIG"] = json.dumps(config or {})
+        run_env.update(env or {})
+        # Mock platform detection; all external Herdr calls hit our temporary
+        # executable. No process listing, config changes, or real socket access.
+        prefix = 'uname() { printf "%s\\n" "' + os_name + '"; }\n'
+        program = prefix + FUNCTIONS + "\nstale_pids() { return 0; }\n"
+        program += tail or "live_handoff\n"
+        return subprocess.run(
+            ["/bin/bash", "-c", program, "herdr-fork-test", *args],
+            env=run_env, text=True, capture_output=True, timeout=10,
+        )
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def handoffs(self):
+        return [call for call in self.calls() if "live-handoff" in call["args"]]
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_named_session_overrides_inherited_sockets_on_both_platforms(self):
+        for os_name in ("Darwin", "Linux"):
+            with self.subTest(os_name=os_name):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script(
+                    ["--handoff", "--session", "coding_agents", "--keep-build"],
+                    {"sessions": [{"name": "default", "running": False},
+                                  {"name": "coding_agents", "running": True}]},
+                    {"HERDR_SESSION": "wrong", "HERDR_SOCKET_PATH": "/tmp/wrong.sock",
+                     "HERDR_CLIENT_SOCKET_PATH": "/tmp/wrong-client.sock"}, os_name,
+                )
+                self.assert_ok(result)
+                call, = self.handoffs()
+                self.assertEqual(call["target"], "coding_agents")
+                self.assertTrue(all(value is None for value in call["env"].values()))
+                self.assertEqual(call["args"], ["--session", "coding_agents", "server",
+                    "live-handoff", "--import-exe", str(self.bin / "herdr"),
+                    "--expected-protocol", "99"])
+
+    def test_all_skips_stopped_default_and_handles_multiple_named_sessions(self):
+        result = self.run_script(["--handoff", "--all-sessions"], {"sessions": [
+            {"name": "default", "running": False},
+            {"name": "coding_agents", "running": True},
+            {"name": "work", "running": True},
+        ]}, {"HERDR_SESSION": "wrong", "HERDR_SOCKET_PATH": "/tmp/wrong.sock"})
+        self.assert_ok(result)
+        self.assertEqual([c["target"] for c in self.handoffs()], ["coding_agents", "work"])
+        self.assertIn("default: not running", result.stdout)
+        self.assertIn("2 attempted; 1 stopped; 0 failed", result.stdout)
+        for call in self.calls():
+            if call["args"] == ["session", "list", "--json"] or "--session" in call["args"]:
+                self.assertTrue(all(value is None for value in call["env"].values()))
+
+    def test_all_includes_running_default(self):
+        result = self.run_script(["--all-sessions", "--handoff"])
+        self.assert_ok(result)
+        self.assertEqual(self.handoffs()[0]["args"][:2], ["--session", "default"])
+
+    def test_plain_handoff_preserves_inherited_target(self):
+        result = self.run_script(["--handoff"], {"sessions": [
+            {"name": "coding_agents", "running": True},
+        ]}, {"HERDR_SESSION": "coding_agents", "HERDR_SOCKET_PATH": "/tmp/custom.sock"})
+        self.assert_ok(result)
+        call, = self.handoffs()
+        self.assertNotIn("--session", call["args"])
+        self.assertEqual(call["env"]["HERDR_SOCKET_PATH"], "/tmp/custom.sock")
+
+    def test_plain_stopped_default_suggests_selector_without_handoff(self):
+        result = self.run_script(["--handoff"], {"sessions": [
+            {"name": "default", "running": False},
+            {"name": "coding_agents", "running": True},
+        ]})
+        self.assert_ok(result)
+        self.assertEqual(self.handoffs(), [])
+        self.assertIn("--handoff --all-sessions", result.stdout)
+
+    def test_failure_does_not_stop_later_sessions_or_claim_panes_survived(self):
+        result = self.run_script(["--handoff", "--all-sessions"], {
+            "sessions": [{"name": "first", "running": True},
+                         {"name": "second", "running": True}],
+            "handoff_failure": ["first"],
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual([c["target"] for c in self.handoffs()], ["first", "second"])
+        self.assertIn("1 failed", result.stdout)
+        self.assertNotIn("panes intact", result.stdout)
+
+    def test_confirmation_failure_is_nonzero(self):
+        result = self.run_script(["--handoff", "--session=default"], {
+            "confirmation_failure": ["default"],
+        })
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("replacement server could not be confirmed", result.stdout)
+
+    def test_status_failure_prevents_handoff(self):
+        result = self.run_script(["--handoff"], {"status_failure": ["default"]})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.handoffs(), [])
+
+    def test_discovery_errors_never_fall_back_to_default(self):
+        cases = [{"list_failure": True}, {"raw_list": "not JSON"},
+                 {"raw_list": "[]"}, {"raw_list": '{"sessions": null}'},
+                 {"sessions": [{"name": "default", "running": True},
+                               {"name": "bad/name", "running": True}]},
+                 {"sessions": [{"name": "default", "running": "true"}]},
+                 {"sessions": [{"name": "default", "running": True}] * 2}]
+        for config in cases:
+            with self.subTest(config=config):
+                self.log.unlink(missing_ok=True)
+                result = self.run_script(["--handoff", "--all-sessions"], config)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.handoffs(), [])
+
+    def test_unreachable_session_is_not_misreported_as_stopped(self):
+        result = self.run_script(["--handoff", "--all-sessions"], {"sessions": [
+            {"name": "broken", "running": False, "connection_error": "permission denied"},
+            {"name": "work", "running": True},
+        ]})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual([c["target"] for c in self.handoffs()], ["work"])
+        self.assertIn("broken: cannot reach socket", result.stdout)
+
+    def test_no_running_sessions_is_successful_noop(self):
+        result = self.run_script(["--handoff", "--all-sessions"], {"sessions": [
+            {"name": "default", "running": False},
+        ]})
+        self.assert_ok(result)
+        self.assertEqual(self.handoffs(), [])
+
+    def test_schema_failure_keeps_explicit_import_exe(self):
+        result = self.run_script(["--handoff"], {"schema_failure": True})
+        self.assert_ok(result)
+        call, = self.handoffs()
+        self.assertNotIn("--expected-protocol", call["args"])
+        self.assertIn(str(self.bin / "herdr"), call["args"])
+
+    def test_invalid_arguments_abort_before_any_binary_call(self):
+        cases = [["--handoff", "--session"], ["--session=default"], ["--all-sessions"],
+                 ["--handoff", "--session", "x", "--all-sessions"],
+                 ["--handoff", "--session=one", "--session=two"],
+                 ["build", "--handoff"], ["status", "--handoff"],
+                 ["--handoff", "--typo"], ["status", "build"],
+                 ["--handoff", "--session=../bad"], ["--handoff", "--session="],
+                 ["--handoff", "--session", "--all-sessions"]]
+        for args in cases:
+            with self.subTest(args=args):
+                result = self.run_script(args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_combined_flags_and_existing_modes(self):
+        for args, expected in [([], "install 0 0 0"), (["status"], "status 0 0 0"),
+                               (["build"], "build 0 0 0"),
+                               (["--force", "--keep-build", "--allow-running"], "install 1 1 1")]:
+            with self.subTest(args=args):
+                result = self.run_script(args, tail='printf "%s %s %s %s\\n" "$MODE" "$FORCE" "$KEEP" "$ALLOW_RUNNING"\n')
+                self.assert_ok(result)
+                self.assertEqual(result.stdout.strip(), expected)
+                self.assertEqual(self.calls(), [])
+
+    def test_help_documents_both_selectors_without_calling_binary(self):
+        result = self.run_script(["--help"])
+        self.assert_ok(result)
+        self.assertIn("--session coding_agents", result.stdout)
+        self.assertIn("--handoff --all-sessions", result.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_already_current_path_still_hands_off(self):
+        source = self.root / "fake-source"
+        source.mkdir()
+        (source / ".installed-from").write_text("test-head\n")
+        tail = r'''
+SRC=$TEST_SOURCE
+STAMP="$SRC/.installed-from"
+check_prereqs() { :; }
+ensure_src() { HEAD_SHA=test-head; }
+read_toolchains() { RUST=test; ZIG_VERSION=test; }
+purge_artifacts() { printf 'MOCK cleanup only\n'; }
+'''
+        # Exercise the actual main-flow short circuit, stubbing fetching and
+        # cleanup. The fake stamp guarantees we never reach the install path.
+        tail += SOURCE.split("# --- update + build ", 1)[1].split("\n", 1)[1]
+        result = self.run_script(["--handoff", "--all-sessions"],
+                                 env={"TEST_SOURCE": str(source)}, tail=tail)
+        self.assert_ok(result)
+        self.assertIn("Already current", result.stdout)
+        self.assertEqual(len(self.handoffs()), 1)
+        self.assertIn("MOCK cleanup only", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

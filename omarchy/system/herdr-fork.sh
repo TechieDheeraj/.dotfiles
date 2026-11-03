@@ -51,22 +51,14 @@ STAMP="$SRC/.installed-from"
 # the zig cache lives under vendor/ rather than target/.
 ARTIFACTS=("$SRC/target" "$SRC/vendor/libghostty-vt/.zig-cache" "$SRC/vendor/libghostty-vt/zig-out")
 
-MODE=${1:-install}
+MODE=install
 FORCE=0
 KEEP=0
 ALLOW_RUNNING=0
 HANDOFF=0
 HELP=0
-[[ $MODE == --help || $MODE == -h ]] && { HELP=1; MODE=install; }
-[[ $MODE == --force ]]         && { FORCE=1; MODE=install; }
-[[ $MODE == --keep-build ]]    && { KEEP=1;  MODE=install; }
-# Implies --allow-running: handing off is only meaningful when a server is up,
-# so refusing to install under live sessions would make the flag unusable.
-[[ $MODE == --handoff ]]       && { HANDOFF=1; ALLOW_RUNNING=1; MODE=install; }
-# Separate from --force on purpose: "install over live sessions" and "rebuild
-# even though nothing changed" are unrelated concerns, and folding them into one
-# flag means paying a full rebuild just to get past the guard.
-[[ $MODE == --allow-running ]] && { ALLOW_RUNNING=1; MODE=install; }
+HANDOFF_SESSION=""
+ALL_SESSIONS=0
 
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 info() { printf '    %-22s %s\n' "$1" "${2-}"; }
@@ -80,10 +72,10 @@ herdr-fork.sh -- build and install herdr from your fork, replacing the
 distro-packaged build. Runs on Linux (Arch/Omarchy) and macOS.
 
 USAGE
-  bash herdr-fork.sh [command | flag]
+  bash herdr-fork.sh [command] [flags]
 
-  Takes at most one argument. Anything unrecognised is an error rather than a
-  silent fall-through to a full install.
+  Flags can be combined. Unknown arguments and conflicting session selectors
+  are errors before any fetch, build, install or handoff.
 
 COMMANDS
   (none)             update, build if the branch moved, install, verify, clean up
@@ -91,14 +83,25 @@ COMMANDS
   build              update + build, then stop before installing (keeps artifacts)
   --help, -h         this text
 
-FLAGS  (each runs the default install flow, with one behaviour changed)
+FLAGS
   --force            rebuild and reinstall even when nothing changed
   --keep-build       install but KEEP build artifacts, for fast iteration
   --allow-running    install while herdr sessions are live. They keep running
                      the OLD binary until you restart them yourself
-  --handoff          install, then live-handoff the running server onto the new
-                     binary WITHOUT losing panes. Implies --allow-running, and
-                     still hands off when the binary is already up to date
+  --handoff          install, then attempt live handoff to the installed fork.
+                     Implies --allow-running; also runs when already up to date.
+                     Without a selector, uses the inherited session/socket, or
+                     default when none is set (same as before)
+  --session NAME     with --handoff, target only this local session (default is
+                     also a valid name). Overrides inherited socket settings
+  --all-sessions     with --handoff, target every discovered running LOCAL session.
+                     Skips stopped sessions; ignores inherited socket settings.
+                     Requires python3 to parse the session list safely
+
+EXAMPLES
+  bash herdr-fork.sh --handoff --session coding_agents
+  bash herdr-fork.sh --handoff --all-sessions
+  bash herdr-fork.sh --handoff --all-sessions --keep-build
 
 ENVIRONMENT
   HERDR_REPO         fork to build from
@@ -125,11 +128,61 @@ NOTES
   original binary and go on drawing the old UI until restarted; the script lists
   any it finds so a stale layout is not mistaken for a failed install.
 
+  These selectors never hand off remote machines. Run this script on each host
+  separately. Handoff is experimental: failures are reported per session, never
+  followed by an automatic stop/restart, and make the script exit nonzero. Other
+  sessions in --all-sessions are still attempted. The installed binary remains.
+
   Never run \`herdr update\` on a machine tracking this fork. It downloads the
   official release and overwrites the fork build.
 
   This script only ever FETCHES from the remote -- no push, commit or tag.
 EOF
+}
+
+usage_error() {
+  printf 'xx  %s\nRun herdr-fork.sh --help for usage.\n' "$*" >&2
+  exit 2
+}
+
+parse_args() {
+  local command_seen=0 session_seen=0 LC_ALL=C
+  while (( $# )); do
+    case $1 in
+      install|status|build)
+        (( ! command_seen )) || usage_error "only one command is allowed"
+        MODE=$1; command_seen=1 ;;
+      --help|-h) HELP=1 ;;
+      --force) FORCE=1 ;;
+      --keep-build) KEEP=1 ;;
+      --allow-running) ALLOW_RUNNING=1 ;;
+      --handoff) HANDOFF=1; ALLOW_RUNNING=1 ;;
+      --all-sessions) ALL_SESSIONS=1 ;;
+      --session|--session=*)
+        (( ! session_seen )) || usage_error "--session may only be provided once"
+        if [[ $1 == --session ]]; then
+          (( $# >= 2 )) || usage_error "--session requires a name"
+          [[ $2 != --* ]] || usage_error "--session requires a name before the next flag"
+          shift
+          HANDOFF_SESSION=$1
+        else
+          HANDOFF_SESSION=${1#--session=}
+        fi
+        session_seen=1
+        [[ $HANDOFF_SESSION =~ ^[a-zA-Z0-9_.-]+$ &&
+           ${#HANDOFF_SESSION} -le 64 && $HANDOFF_SESSION != . &&
+           $HANDOFF_SESSION != .. ]] || usage_error "invalid session name: $HANDOFF_SESSION"
+        ;;
+      *) usage_error "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  (( ! ALL_SESSIONS || ! session_seen )) ||
+    usage_error "--session and --all-sessions cannot be combined"
+  (( HANDOFF || (! ALL_SESSIONS && ! session_seen) )) ||
+    usage_error "--session and --all-sessions require --handoff"
+  [[ $MODE == install ]] || (( ! HANDOFF )) ||
+    usage_error "--handoff is only available with the install flow"
 }
 
 # --- install location -------------------------------------------------------
@@ -216,17 +269,13 @@ SUDO=sudo
 [[ -w ${DEST%/*} || ${EUID:-$(id -u)} -eq 0 ]] && SUDO=
 
 # Deferred to here so --help can print the paths this machine resolved.
+parse_args "$@"
 (( HELP )) && { usage; exit 0; }
 
-# Without this, a typo ("--foce", "--hand-off") fell through as an unrecognised
-# MODE and silently ran a full install -- the most destructive default possible
-# for a mistyped flag.
-case $MODE in
-  install|status|build) ;;
-  *) printf '\033[1;31mxx  unknown argument: %s\033[0m\n\n' "$MODE" >&2
-     usage >&2
-     exit 2 ;;
-esac
+# Check this before installing, not after replacing the binary.
+if (( ALL_SESSIONS )); then
+  command -v python3 >/dev/null 2>&1 || die "--all-sessions requires python3"
+fi
 
 # --- toolchains -------------------------------------------------------------
 # Read from the tree rather than hardcoded, so a rebase that bumps either one
@@ -465,16 +514,104 @@ stale_pids() {
   return 0
 }
 
-live_handoff() {
-  if ! pgrep -x herdr >/dev/null 2>&1; then
-    info "handoff" "no herdr running -- nothing to hand off"
+handoff_cli() {
+  if [[ -n $HANDOFF_SESSION ]]; then
+    env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_SESSION \
+      "$DEST" --session "$HANDOFF_SESSION" "$@"
+  else
+    "$DEST" "$@"
+  fi
+}
+
+# JSON is a contract; the human-readable table is not. Validate the complete
+# list before emitting any targets so malformed data cannot cause a partial run.
+handoff_session_targets() {
+  local sessions
+  sessions=$(env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_SESSION \
+    "$DEST" session list --json) || return 1
+  printf '%s\n' "$sessions" | python3 -c '
+import json, re, sys
+try:
+    payload = json.load(sys.stdin)
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(sessions, list):
+        raise ValueError("expected a session array")
+    targets, seen = [], set()
+    for session in sessions:
+        if not isinstance(session, dict):
+            raise ValueError("expected a session object")
+        name, running = session.get("name"), session.get("running")
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", name)
+                or name in (".", "..") or name in seen or type(running) is not bool):
+            raise ValueError("invalid or duplicate session entry")
+        seen.add(name)
+        state = "running" if running else "unreachable" if session.get("connection_error") else "stopped"
+        targets.append((name, state))
+    for name, state in targets:
+        print(name + "\t" + state)
+except (ValueError, TypeError) as error:
+    print("Cannot enumerate local sessions: " + str(error), file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+handoff_one() {
+  # Bash dynamic scope lets handoff_cli use this target without changing the
+  # caller's selector. An empty name preserves legacy inherited-socket behavior.
+  local HANDOFF_SESSION=$1 label out status
+  shift
+  label=${HANDOFF_SESSION:-${HERDR_SOCKET_PATH:-${HERDR_SESSION:-default}}}
+  info "handoff target" "$label"
+  if ! status=$(handoff_cli status server 2>&1); then
+    printf '    %s\n' "$status"
+    info "handoff FAILED" "$label: could not check server status; no handoff attempted"
+    return 1
+  fi
+  if grep -qx 'status: not running' <<< "$status"; then
+    info "handoff skipped" "$label: not running"
+    if [[ -z $HANDOFF_SESSION ]]; then
+      info "hint" "use --handoff --session NAME or --handoff --all-sessions"
+    fi
     return 0
+  fi
+  if ! grep -qx 'status: running' <<< "$status"; then
+    printf '    %s\n' "$status"
+    info "handoff FAILED" "$label: unrecognised status; no handoff attempted"
+    return 1
+  fi
+
+  if out=$(handoff_cli server live-handoff "$@" 2>&1); then
+    printf '    %s\n' "$out"
+    if status=$(handoff_cli status server 2>&1) &&
+       grep -qx 'status: running' <<< "$status"; then
+      info "server now ($label)" "$(sed -n 's/^version: //p' <<< "$status")"
+      return 0
+    fi
+    printf '    %s\n' "$status"
+    info "handoff FAILED" "$label: replacement server could not be confirmed"
+  else
+    printf '    %s\n' "$out"
+    info "handoff FAILED" "$label: inspect its server status/log before retrying"
+  fi
+  # Do not promise that panes survived an unknown failure, or automatically stop
+  # anything. The binary installation succeeded independently of this handoff.
+  info "installed binary" "$DEST (kept; no automatic stop/restart performed)"
+  return 1
+}
+
+live_handoff() {
+  local targets="" name state failed=0 attempted=0 skipped=0
+  if (( ALL_SESSIONS )); then
+    targets=$(handoff_session_targets) || {
+      info "handoff FAILED" "could not enumerate sessions; no handoffs attempted"
+      return 1
+    }
   fi
   # Ask the NEW binary what protocol it speaks, so the server can verify the
   # replacement actually came up as expected instead of trusting the swap.
-  local proto args=(--import-exe "$DEST") out
+  local proto args=(--import-exe "$DEST")
   proto=$("$DEST" api schema --json 2>/dev/null |
-          sed -nE 's/.*"protocol"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1)
+          sed -nE 's/.*"protocol"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1) || proto=""
   if [[ -n $proto ]]; then
     args+=(--expected-protocol "$proto")
     info "expecting protocol" "$proto"
@@ -482,25 +619,33 @@ live_handoff() {
     info "warning" "could not read protocol from the new binary -- handing off unverified"
   fi
 
-  if out=$("$DEST" server live-handoff "${args[@]}" 2>&1); then
-    printf '    %s\n' "$out"
-    info "server now" "$("$DEST" status server 2>&1 | sed -n 's/^version: //p')"
+  if (( ALL_SESSIONS )); then
+    while IFS=$'\t' read -r name state; do
+      [[ -n $name ]] || continue
+      case $state in
+        stopped)
+          info "handoff skipped" "$name: not running"
+          skipped=$((skipped + 1)) ;;
+        unreachable)
+          info "handoff FAILED" "$name: cannot reach socket; check session list --json"
+          failed=$((failed + 1)) ;;
+        running)
+          attempted=$((attempted + 1))
+          handoff_one "$name" "${args[@]}" || failed=$((failed + 1)) ;;
+      esac
+    done <<< "$targets"
+    info "handoff summary" "$attempted attempted; $skipped stopped; $failed failed"
   else
-    printf '    %s\n' "$out"
-    # Not fatal: a refused handoff leaves the OLD server running with your
-    # panes intact, which is the safe outcome. The new binary is installed
-    # either way, so a plain restart still picks it up.
-    info "handoff" "FAILED -- old server kept running, panes intact"
-    info "" "restart herdr when convenient to pick up the new binary"
-    return 0
+    handoff_one "$HANDOFF_SESSION" "${args[@]}" || failed=1
   fi
 
   local stale
   stale=$(stale_pids)
   if [[ -n $stale ]]; then
-    info "still on old binary" "these did not hand off and need a restart:"
+    info "still on old binary" "clients/wrappers may need reopening; inspect servers before restarting:"
     echo "$stale" | while read -r p; do ps -p "$p" -o pid=,command= | sed 's/^/      /'; done
   fi
+  (( failed == 0 ))
 }
 
 # --- status -----------------------------------------------------------------
