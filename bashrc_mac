@@ -120,6 +120,10 @@ fi
 
 # MY CHANGES
 
+# Keep Claude Code in its classic renderer so conversations remain in
+# Kitty's native (effectively unlimited) scrollback buffer.
+export CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1
+
 export GOROOT=/usr/local/go
 #export GOROOT=/usr/lib/go
 export GOPATH=$HOME/go
@@ -400,7 +404,7 @@ sshn() { echo $@ | sed "s/\<privateKey\>/\~\/\.ssh\/id_rsa/g" | pbcopy ; }
 utok() {
 		sed -i ''  "s/\(token \= \).*/\1\"${AWS_SESSION_TOKEN}\"/g" /Users/dheeraj/Documents/code/Jenkins-Configuration-as-code/DevOps/python/terra_py/terra_py.py 
 }
-mvid() { ffmpeg -i $1 -i $2 -c:v copy -c:a copy ai_session_$3.mp4; }
+#mvid() { ffmpeg -i $1 -i $2 -c:v copy -c:a copy $3.mp4; }
 export GO111MODULE=on
 
 ### MANAGED BY RANCHER DESKTOP START (DO NOT EDIT)
@@ -565,3 +569,47 @@ if [ -n "${CMUX_WORKSPACE_ID:-}" ] && [ -n "${GHOSTTY_SHELL_FEATURES:-}" ]; then
     printf '\e[1 q'   # blinking block for the current pane, before the first prompt
 fi
 # --------------------------------------------------------------------------
+alias claude_danger='claude --dangerously-skip-permissions'
+alias hyoga='herdr --remote dheeraj@yoga --remote-keybindings server'
+ycp(){ scp -r $@ yoga:/tmp/ ;}
+zcp(){ scp -r $@ zbook:/tmp/ ;}
+#mvid() { ffmpeg -i $1 -i $2 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0[outv]" -map "[outv]" $3; }
+# usage: mvid <count> <in1> ... <inN> <out>   e.g. mvid 3 a.mov b.mov c.mov out.mov
+mvid() {
+    if ! [[ "$1" =~ ^[0-9]+$ ]] || [ "$1" -lt 1 ] || [ $# -ne $(( $1 + 2 )) ]; then
+        echo "usage: mvid <count> <in1> ... <inN> <out>" >&2
+        return 1
+    fi
+
+    local n=$1; shift
+    local out="${@: -1}"
+    local w=0 h=0 iw ih i f
+    local args=() filter="" concat=""
+
+    # find the largest width/height across all inputs
+    for (( i = 1; i <= n; i++ )); do
+        f=${!i}
+        IFS=x read -r iw ih _ <<< "$(ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height -of csv=s=x:p=0 "$f")"
+        if [ -z "$iw" ] || [ -z "$ih" ]; then
+            echo "mvid: cannot read video stream from '$f'" >&2
+            return 1
+        fi
+        (( iw > w )) && w=$iw
+        (( ih > h )) && h=$ih
+        args+=(-i "$f")
+    done
+
+    # pad every input to WxH (centered), then concat them in order
+    for (( i = 0; i < n; i++ )); do
+        filter+="[$i:v]pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1[v$i];"
+        concat+="[v$i]"
+    done
+    filter+="${concat}concat=n=$n:v=1:a=0[outv]"
+
+    ffmpeg "${args[@]}" \
+      -filter_complex "$filter" \
+      -map "[outv]" \
+      -c:v libx264 -crf 18 -preset medium \
+      "$out"
+}
