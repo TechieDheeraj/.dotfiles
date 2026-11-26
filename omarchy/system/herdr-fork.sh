@@ -583,12 +583,24 @@ handoff_one() {
     return 1
   fi
 
+  # Capture existing clients while their current terminal screen is available.
+  # Old servers may omit alternate-screen contents from the transfer.
+  local resume_pending=0
+  if [[ -f $SRC/scripts/codex-session-handoff.py ]]; then
+    local resume_args=(--herdr "$DEST")
+    [[ -z $HANDOFF_SESSION ]] || resume_args+=(--session "$HANDOFF_SESSION")
+    python3 "$SRC/scripts/codex-session-handoff.py" "${resume_args[@]}" || resume_pending=1
+  fi
+
   if out=$(handoff_cli server live-handoff "$@" 2>&1); then
     printf '    %s\n' "$out"
     if status=$(handoff_cli status server 2>&1) &&
        grep -qx 'status: running' <<< "$status"; then
       info "server now ($label)" "$(sed -n 's/^version: //p' <<< "$status")"
-      return 0
+      if (( resume_pending )); then
+        info "resume setup PENDING" "$label: server handoff succeeded; see the Codex details above"
+      fi
+      return "$resume_pending"
     fi
     printf '    %s\n' "$status"
     info "handoff FAILED" "$label: replacement server could not be confirmed"

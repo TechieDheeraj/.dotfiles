@@ -117,6 +117,24 @@ class HandoffTests(unittest.TestCase):
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_resume_migration_targets_same_session_and_propagates_pending(self):
+        source = self.root / "source"
+        scripts = source / "scripts"
+        scripts.mkdir(parents=True)
+        helper = scripts / "codex-session-handoff.py"
+        helper.write_text("import sys\nprint('migration args:', repr(sys.argv[1:]))\nsys.exit(1)\n")
+        result = self.run_script(
+            ["--handoff", "--session", "coding_agents"],
+            {"sessions": [{"name": "coding_agents", "running": True}]},
+            {"TEST_SOURCE": str(source)},
+            tail='SRC="$TEST_SOURCE"\nlive_handoff\n',
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(self.handoffs()), 1)
+        self.assertIn("'--session', 'coding_agents'", result.stdout)
+        self.assertIn("server handoff succeeded", result.stdout)
+        self.assertIn("resume setup PENDING", result.stdout)
+
     def test_named_session_overrides_inherited_sockets_on_both_platforms(self):
         for os_name in ("Darwin", "Linux"):
             with self.subTest(os_name=os_name):
