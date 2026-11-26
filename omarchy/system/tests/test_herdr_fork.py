@@ -60,6 +60,8 @@ elif args[:2] == ["server", "live-handoff"]:
     print("live handoff complete")
 elif args == ["--version"]:
     print("herdr fork-test")
+elif args == ["config", "check"]:
+    print("config: ok")
 else:
     sys.exit("UNEXPECTED COMMAND: " + repr(args))
 '''
@@ -283,6 +285,80 @@ purge_artifacts() { printf 'MOCK cleanup only\n'; }
         self.assertIn("Already current", result.stdout)
         self.assertEqual(len(self.handoffs()), 1)
         self.assertIn("MOCK cleanup only", result.stdout)
+
+    def test_switch_shallow_clone_and_handoff_the_requested_build(self):
+        fork = self.root / "fork"
+        fork.mkdir()
+        self.env.update(HOME=str(self.root / "home"), HERDR_REPO=fork.as_uri(),
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(repo, *args):
+            return subprocess.check_output(["git", "-C", str(repo), *args],
+                                           env=self.env, text=True).strip()
+
+        old, new = "feat_health_check", "feat_resume_session"
+        git(fork, "init", "-q", "-b", old)
+        git(fork, "config", "user.name", "test")
+        git(fork, "config", "user.email", "test@example.invalid")
+        (fork / ".gitignore").write_text("/target/\n")
+        git(fork, "add", ".gitignore")
+        git(fork, "commit", "-qm", "initial")
+        git(fork, "commit", "--allow-empty", "-qm", "health check")
+        self.assert_ok(self.run_script([], env={"HERDR_BRANCH": old}, tail="ensure_src"))
+        src = Path(self.env["HOME"]) / ".local/src/herdr-fork"
+        git(src, "fetch", "-q", "--depth=1", "origin")
+        git(fork, "checkout", "-qb", new)
+        git(fork, "commit", "--allow-empty", "-qm", "resume")
+        tip = git(fork, "rev-parse", "HEAD")
+        self.assertEqual(git(src, "rev-parse", "--is-shallow-repository"), "true")
+        main = SOURCE[SOURCE.index("# --- status "):]
+        status = self.run_script(["status"], env={"HERDR_BRANCH": new}, tail=main)
+        self.assert_ok(status)
+        self.assertRegex(status.stdout, r"remote HEAD\s+" + tip[:7])
+        self.assertNotIn("origin/" + new, git(src, "branch", "-r"))
+
+        # Legacy --keep-build artifacts have no commit stamp. This one cannot
+        # pass config check, so a successful handoff requires a fresh build.
+        binary = src / "target/release/herdr"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 91\n")
+        binary.chmod(0o755)
+        driver = r'''
+check_prereqs() { :; }
+read_toolchains() { RUST=test; ZIG_VERSION=test; }
+resolve_zig() { :; }
+mise() {
+  if [[ $1 == x ]]; then
+    cp "$DEST" "$BIN"
+    printf '\n# fixture build %s\n' "$HEAD_SHA" >> "$BIN"
+  fi
+}
+pkg_installed() { return 1; }
+pgrep() { return 1; }
+''' + main
+        config = {"sessions": [{"name": "coding_agents", "running": True}]}
+        args = ["--handoff", "--session", "coding_agents", "--keep-build"]
+
+        def invoke(branch, flags):
+            return self.run_script(flags, config, {"HERDR_BRANCH": branch}, tail=driver)
+
+        for branch in (new, old):
+            result = invoke(branch, args)
+            self.assert_ok(result)
+            sha = git(fork, "rev-parse", branch)
+            self.assertEqual(git(src, "rev-parse", "HEAD"), sha)
+            self.assertEqual(git(src, "rev-parse", "refs/remotes/origin/" + branch), sha)
+            self.assertEqual(Path(str(binary) + ".built-from").read_text().strip(), sha)
+            self.assertEqual((src / ".installed-from").read_text().strip(), sha)
+            self.assertTrue((self.bin / "herdr").read_text().endswith("# fixture build " + sha + "\n"))
+            self.assertIn("Building (release)", result.stdout)
+            self.assertEqual(self.handoffs()[-1]["target"], "coding_agents")
+        cached = invoke(old, ["build"])
+        self.assert_ok(cached)
+        self.assertNotIn("Building (release)", cached.stdout)
+        self.assertNotEqual(invoke("no-such-branch", args).returncode, 0)
+        self.assertEqual(git(src, "branch", "--show-current"), old)
+        self.assertEqual(len(self.handoffs()), 2)
 
 
 if __name__ == "__main__":

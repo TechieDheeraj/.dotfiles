@@ -429,10 +429,13 @@ ensure_src() {
   if [[ -d $SRC/.git ]]; then
     # depth 50 rather than 1: enough history to show what actually changed, and
     # to cope when the branch history has been rewritten upstream (a rebase).
-    git -C "$SRC" fetch --depth 50 origin "$BRANCH" --quiet
-    local old new
+    # A shallow clone tracks only its original branch. Name the destination
+    # explicitly so switching HERDR_BRANCH also updates its remote-tracking ref.
+    local old new tracking_ref="refs/remotes/origin/$BRANCH"
+    git -C "$SRC" fetch --quiet --depth 50 origin "+refs/heads/$BRANCH:$tracking_ref" ||
+      die "could not fetch branch '$BRANCH' from origin in $SRC"
     old=$(git -C "$SRC" rev-parse HEAD)
-    new=$(git -C "$SRC" rev-parse "origin/$BRANCH")
+    new=$(git -C "$SRC" rev-parse --verify "$tracking_ref^{commit}")
     if [[ $old == "$new" ]]; then
       info "branch" "unchanged ($(git -C "$SRC" log --oneline -1))"
     elif git -C "$SRC" merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
@@ -452,7 +455,7 @@ ensure_src() {
       git -C "$SRC" status --short | sed 's/^/      /'
       die "local changes in $SRC -- commit, stash or discard them first"
     fi
-    git -C "$SRC" checkout -B "$BRANCH" "origin/$BRANCH" --quiet
+    git -C "$SRC" checkout --quiet -B "$BRANCH" "$new"
   else
     mkdir -p "$(dirname "$SRC")"
     git clone --depth 50 --branch "$BRANCH" "$REPO" "$SRC" --quiet
@@ -655,9 +658,8 @@ if [[ $MODE == status ]]; then
   info "repo" "$REPO"
   info "branch" "$BRANCH"
   if [[ -d $SRC/.git ]]; then
-    git -C "$SRC" fetch --depth 50 origin "$BRANCH" --quiet 2>/dev/null || true
     info "local HEAD" "$(git -C "$SRC" rev-parse --short HEAD) $(git -C "$SRC" log --format=%s -1)"
-    info "remote HEAD" "$(git -C "$SRC" rev-parse --short "origin/$BRANCH" 2>/dev/null || echo '?')"
+    info "remote HEAD" "$(git -C "$SRC" ls-remote --exit-code --heads origin "refs/heads/$BRANCH" 2>/dev/null | cut -c1-7 || echo unavailable)"
     info "installed from" "$(cut -c1-7 "$STAMP" 2>/dev/null || echo 'never')"
     info "artifacts" "$([[ -d $SRC/target ]] && echo "present ($(du -sh "$SRC" 2>/dev/null | cut -f1))" || echo "cleaned ($(du -sh "$SRC" 2>/dev/null | cut -f1))")"
   else
@@ -704,6 +706,8 @@ if (( FORCE )); then
   need_build=1; info "rebuild" "forced"
 elif [[ ! -x $BIN ]]; then
   need_build=1; info "rebuild" "no build artifacts (cleaned after last install)"
+elif [[ $(cat "$BIN.built-from" 2>/dev/null) != "$HEAD_SHA" ]]; then
+  need_build=1; info "rebuild" "existing binary has no matching build commit"
 else
   info "rebuild" "reusing existing artifacts"
 fi
@@ -717,12 +721,15 @@ if (( need_build )); then
   resolve_zig
 
   step "Building (release)"
+  # A failed or interrupted Cargo invocation must leave the artifact unverified.
+  rm -f "$BIN.built-from"
   # SHIM_PATH is "<dir>:" when resolve_zig had to force an older SDK, empty
   # otherwise. Scoped to this one command rather than exported, so nothing else
   # in the session inherits a doctored xcrun.
   ( cd "$SRC" && PATH="$SHIM_PATH$PATH" \
       mise x "rust@$RUST" "zig@$ZIG_VERSION" -- cargo build --release )
-  # NOT stamped here. $STAMP means "the installed binary came from this commit",
+  printf '%s\n' "$HEAD_SHA" > "$BIN.built-from"
+  # $STAMP is not updated here. It means "the installed binary came from this commit",
   # and a successful build has installed nothing. Stamping it here made `build`
   # mode poison the next `install`: DEST exists (the OLD binary) and the stamp
   # already matches HEAD, so the "Already current" check short-circuits, purges
