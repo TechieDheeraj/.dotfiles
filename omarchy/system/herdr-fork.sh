@@ -489,6 +489,15 @@ running_herdr() {
   pgrep -x herdr 2>/dev/null | while read -r p; do ps -p "$p" -o pid=,command=; done
 }
 
+# Install the startup hook on this host before handing off. Running Bash
+# processes keep their environment; new/restored shells load the hook.
+install_bash_history() {
+  if [[ -f $SRC/scripts/install-bash-history.py ]]; then
+    step "Installing Bash history integration"
+    python3 "$SRC/scripts/install-bash-history.py"
+  fi
+}
+
 # --- live handoff -----------------------------------------------------------
 # The server can re-exec a replacement binary in place and carry the panes
 # across, which is what `herdr update --handoff` does internally -- minus the
@@ -701,6 +710,7 @@ if [[ $MODE == install ]] && (( ! FORCE )) &&
   step "Already current"
   info "installed" "$("$DEST" --version 2>&1 | head -1)"
   info "from commit" "$(echo "$HEAD_SHA" | cut -c1-7)"
+  install_bash_history
   # "Already current" is about the binary ON DISK, which says nothing about what
   # the RUNNING processes are executing -- install without handoff leaves the
   # server on its old inode. So --handoff still has work to do here, and this is
@@ -810,6 +820,8 @@ info "which herdr" "$resolved"
 [[ $resolved == "$DEST" ]] || info "warning" "PATH prefers $resolved over $DEST"
 info "version" "$("$DEST" --version 2>&1 | head -1)"
 info "config" "$("$DEST" config check 2>&1 | head -1)"
+
+install_bash_history
 
 # After the install and verify, so a handoff never points a live server at a
 # binary that failed its own config check.

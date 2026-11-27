@@ -89,6 +89,7 @@ class HandoffTests(unittest.TestCase):
             "PATH": str(self.tools) + ":/usr/bin:/bin",
             "HERDR_INSTALL_DIR": str(self.bin),
             "TEST_HERDR_CALLS": str(self.log),
+            "TEST_SOURCE": str(self.root / "source"),
             "TEST_HERDR_TRANSFERRED": str(self.root / "transferred"),
         })
 
@@ -99,7 +100,7 @@ class HandoffTests(unittest.TestCase):
         # Mock platform detection; all external Herdr calls hit our temporary
         # executable. No process listing, config changes, or real socket access.
         prefix = 'uname() { printf "%s\\n" "' + os_name + '"; }\n'
-        program = prefix + FUNCTIONS + "\nstale_pids() { return 0; }\n"
+        program = prefix + FUNCTIONS + "\nSRC=$TEST_SOURCE\nstale_pids() { return 0; }\n"
         program += tail or "live_handoff\n"
         return subprocess.run(
             ["/bin/bash", "-c", program, "herdr-fork-test", *args],
@@ -116,6 +117,22 @@ class HandoffTests(unittest.TestCase):
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_bash_history_installer_runs_from_selected_source(self):
+        source = self.root / "source with spaces"
+        scripts = source / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "install-bash-history.py").write_text("print('history hook installed')\n")
+        result = self.run_script([], env={"TEST_SOURCE": str(source)},
+            tail='SRC="$TEST_SOURCE"\ninstall_bash_history\n')
+        self.assert_ok(result)
+        self.assertIn("history hook installed", result.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_older_source_without_history_installer_still_works(self):
+        result = self.run_script([], env={"TEST_SOURCE": str(self.root)},
+            tail='SRC="$TEST_SOURCE"\ninstall_bash_history\n')
+        self.assert_ok(result)
 
     def test_resume_migration_targets_same_session_and_propagates_pending(self):
         source = self.root / "source"
@@ -308,7 +325,8 @@ purge_artifacts() { printf 'MOCK cleanup only\n'; }
         fork = self.root / "fork"
         fork.mkdir()
         self.env.update(HOME=str(self.root / "home"), HERDR_REPO=fork.as_uri(),
-                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                        TEST_SOURCE=str(self.root / "home/.local/src/herdr-fork"))
 
         def git(repo, *args):
             return subprocess.check_output(["git", "-C", str(repo), *args],

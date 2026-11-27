@@ -219,3 +219,13 @@ fime() { grep -irn $1 ~/.bashrc; }
 tat() { tmux att -t $1; }
 export EDITOR=vim
 export TERM='screen-256color'
+
+# Herdr Bash history (managed loader)
+if [ -n "${BASH_VERSION:-}" ]; then
+  _herdr_history_config=${XDG_CONFIG_HOME:-$HOME/.config}
+  case $_herdr_history_config in /*) ;; *) _herdr_history_config=$HOME/.config ;; esac
+  if [ -r "$_herdr_history_config/herdr/bash-history.bash" ]; then
+    . "$_herdr_history_config/herdr/bash-history.bash"
+  fi
+  unset _herdr_history_config
+fi
