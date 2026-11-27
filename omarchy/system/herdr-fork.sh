@@ -498,6 +498,22 @@ install_bash_history() {
   fi
 }
 
+# Existing Claude conversations are recovered by the receiving server. Install
+# the hook as well so later starts and conversation switches report their IDs.
+install_claude_integration() {
+  local claude_dir=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}
+  case $claude_dir in
+    '~') claude_dir=$HOME ;;
+    '~/'*) claude_dir="$HOME/${claude_dir#\~/}" ;;
+  esac
+  [[ -d $claude_dir ]] || return 0
+  step "Installing Claude session integration"
+  if ! "$DEST" integration install claude; then
+    info "resume setup FAILED" "Claude integration could not be installed; fix the error and rerun"
+    return 1
+  fi
+}
+
 # --- live handoff -----------------------------------------------------------
 # The server can re-exec a replacement binary in place and carry the panes
 # across, which is what `herdr update --handoff` does internally -- minus the
@@ -711,6 +727,7 @@ if [[ $MODE == install ]] && (( ! FORCE )) &&
   info "installed" "$("$DEST" --version 2>&1 | head -1)"
   info "from commit" "$(echo "$HEAD_SHA" | cut -c1-7)"
   install_bash_history
+  install_claude_integration
   # "Already current" is about the binary ON DISK, which says nothing about what
   # the RUNNING processes are executing -- install without handoff leaves the
   # server on its old inode. So --handoff still has work to do here, and this is
@@ -822,6 +839,7 @@ info "version" "$("$DEST" --version 2>&1 | head -1)"
 info "config" "$("$DEST" config check 2>&1 | head -1)"
 
 install_bash_history
+install_claude_integration
 
 # After the install and verify, so a handoff never points a live server at a
 # binary that failed its own config check.

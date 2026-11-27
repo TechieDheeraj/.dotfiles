@@ -58,6 +58,10 @@ elif args[:2] == ["server", "live-handoff"]:
     with open(os.environ["TEST_HERDR_TRANSFERRED"], "a") as state:
         state.write(target + "\n")
     print("live handoff complete")
+elif args == ["integration", "install", "claude"]:
+    if config.get("claude_install_failure"):
+        sys.exit("Claude settings could not be updated")
+    print("Claude hook installed")
 elif args == ["--version"]:
     print("herdr fork-test")
 elif args == ["config", "check"]:
@@ -86,6 +90,8 @@ class HandoffTests(unittest.TestCase):
                     "BASH_ENV", "ENV", "HERDR_INSTALL_DIR"):
             self.env.pop(key, None)
         self.env.update({
+            "HOME": str(self.root / "home"),
+            "CLAUDE_CONFIG_DIR": "",
             "PATH": str(self.tools) + ":/usr/bin:/bin",
             "HERDR_INSTALL_DIR": str(self.bin),
             "TEST_HERDR_CALLS": str(self.log),
@@ -128,6 +134,41 @@ class HandoffTests(unittest.TestCase):
         self.assert_ok(result)
         self.assertIn("history hook installed", result.stdout)
         self.assertEqual(self.calls(), [])
+
+    def test_claude_hook_installed_for_existing_config_home(self):
+        (self.root / "home/.claude").mkdir(parents=True)
+        result = self.run_script([], tail="install_claude_integration\n")
+        self.assert_ok(result)
+        self.assertEqual([c["args"] for c in self.calls()],
+                         [["integration", "install", "claude"]])
+
+    def test_claude_hook_respects_custom_and_tilde_config_paths(self):
+        for configured, directory in [
+            (str(self.root / "custom claude"), self.root / "custom claude"),
+            ("~/claude profile", self.root / "home/claude profile"),
+            ("~", self.root / "home"),
+        ]:
+            with self.subTest(configured=configured):
+                directory.mkdir(parents=True, exist_ok=True)
+                self.log.unlink(missing_ok=True)
+                result = self.run_script([], env={"CLAUDE_CONFIG_DIR": configured},
+                                         tail="install_claude_integration\n")
+                self.assert_ok(result)
+                self.assertEqual([c["args"] for c in self.calls()],
+                                 [["integration", "install", "claude"]])
+
+    def test_no_claude_profile_is_a_noop(self):
+        result = self.run_script([], tail="install_claude_integration\n")
+        self.assert_ok(result)
+        self.assertEqual(self.calls(), [])
+
+    def test_claude_setup_failure_prevents_successful_handoff_claim(self):
+        (self.root / "home/.claude").mkdir(parents=True)
+        result = self.run_script(["--handoff"], {"claude_install_failure": True},
+                                 tail="install_claude_integration\nlive_handoff\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("resume setup FAILED", result.stdout)
+        self.assertEqual(self.handoffs(), [])
 
     def test_older_source_without_history_installer_still_works(self):
         result = self.run_script([], env={"TEST_SOURCE": str(self.root)},
