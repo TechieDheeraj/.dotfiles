@@ -13,12 +13,12 @@
 # Environment overrides, all optional:
 #   HERDR_REPO         fork to build from
 #   HERDR_BRANCH       branch to track
-#   HERDR_INSTALL_DIR  where the binary lands (default: see pick_install_dir)
+#   HERDR_INSTALL_DIR  where the binary lands (Linux: ~/.local/bin; macOS: PATH)
 #   HERDR_MACOS_SDK    macOS SDK to build against (default: see resolve_zig)
 #
 # BUILD ARTIFACTS ARE DELETED AFTER A SUCCESSFUL INSTALL. They are enormous --
 # 765 MB of the 819 MB tree, mostly vendor/libghostty-vt/.zig-cache at 413 MB --
-# and worthless once the binary is in /usr/local/bin. The source and .git stay
+# and worthless once the binary is installed. The source and .git stay
 # (~54 MB) so the next run is still just a fetch. Cost: the next rebuild is a
 # full one (~2.5 min) rather than incremental. Use --keep-build if you are
 # iterating and want that back.
@@ -30,13 +30,10 @@
 # commit, no tag, no remote write of any kind -- do your development on GitHub or
 # elsewhere and this just consumes whatever is on the branch.
 #
-# WHY NOT JUST UNINSTALL THE PACKAGE AND DROP A BINARY IN:
-# that is what this does, but the ordering matters. On Arch /usr/local/bin
-# precedes /usr/bin, so the fork wins even if the package comes back, and
-# removing the package is safe: `pacman -Qi herdr` reports "Required By: None"
-# and it is only an *optional* dep of omarchy-settings, so omarchy-update will
-# not pull it back. On macOS there is no single dir you can count on winning --
-# see pick_install_dir, which measures PATH instead of assuming.
+# Linux updates the same per-user path used by Herdr's download installer.
+# Put ~/.local/bin before system directories in PATH; verification reports a
+# different command resolution. On macOS, pick_install_dir measures PATH.
+# Existing standalone copies elsewhere are not removed automatically.
 
 set -euo pipefail
 
@@ -46,6 +43,8 @@ SRC="$HOME/.local/src/herdr-fork"
 BIN="$SRC/target/release/herdr"
 # Deliberately OUTSIDE target/: the cleanup below deletes target/, and a stamp
 # living in there would vanish with it, making every run look like a rebuild.
+# The stamp records commit, destination, and binary SHA-256 on separate lines.
+# Legacy commit-only stamps require one verified reinstall at the chosen path.
 STAMP="$SRC/.installed-from"
 # Everything cargo and zig generate. build.rs drives the zig build, which is why
 # the zig cache lives under vendor/ rather than target/.
@@ -108,9 +107,9 @@ ENVIRONMENT
                        now: $REPO
   HERDR_BRANCH       branch to track
                        now: $BRANCH
-  HERDR_INSTALL_DIR  where the binary lands. Default is whichever of
-                     /usr/local/bin, ~/.local/bin or the Homebrew prefix your
-                     PATH prefers, so the fork always wins
+  HERDR_INSTALL_DIR  where the binary lands. Linux defaults to ~/.local/bin.
+                     On macOS, PATH order selects ~/.local/bin, /usr/local/bin
+                     or the Homebrew prefix. An explicit override wins.
                        now: $DEST
   HERDR_MACOS_SDK    macOS SDK to build against. Default probes for one the
                      pinned zig can actually link (macOS only)
@@ -252,21 +251,21 @@ case $OS in
     pkg_label()     { echo "pacman herdr"; }
     pkg_status()    { pacman -Q herdr 2>/dev/null || echo 'removed (correct)'; }
     mise_hint="curl https://mise.run | sh"
-    # Pinned rather than ranked: on Arch /usr/local/bin already beats /usr/bin,
-    # the reasoning in the header depends on that specific directory, and this
-    # path is the one that has actually been exercised. Set HERDR_INSTALL_DIR if
-    # your PATH puts something ahead of it.
-    INSTALL_DIR=/usr/local/bin
+    # Match Herdr's per-user installer so fork updates replace that copy.
+    INSTALL_DIR="$HOME/.local/bin"
     ;;
   *) die "unsupported platform: $OS (expected Linux or Darwin)" ;;
 esac
 DEST="${HERDR_INSTALL_DIR:-$INSTALL_DIR}/herdr"
 
-# /usr/local/bin is root-owned on stock macOS and on Arch, but a Homebrew prefix
-# is owned by you -- in which case sudo is pure friction, and worse, it prompts
-# for a password it does not need.
+# A fresh ~/.local/bin may not exist yet. Check the nearest existing parent
+# so creating a user-owned destination does not unnecessarily require sudo.
+INSTALL_PARENT=${DEST%/*}
+while [[ ! -e $INSTALL_PARENT && ! -L $INSTALL_PARENT ]]; do
+  INSTALL_PARENT=$(dirname "$INSTALL_PARENT")
+done
 SUDO=sudo
-[[ -w ${DEST%/*} || ${EUID:-$(id -u)} -eq 0 ]] && SUDO=
+[[ -w $INSTALL_PARENT || ${EUID:-$(id -u)} -eq 0 ]] && SUDO=
 
 # Deferred to here so --help can print the paths this machine resolved.
 parse_args "$@"
@@ -462,6 +461,41 @@ ensure_src() {
     info "cloned" "$(git -C "$SRC" log --oneline -1)"
   fi
   HEAD_SHA=$(git -C "$SRC" rev-parse HEAD)
+}
+
+# Source commit alone cannot identify the binary at a different install path,
+# or detect a copy overwritten by another installer. Never skip that migration.
+installation_is_current() {
+  local commit destination digest actual
+  [[ -f $STAMP && -f $DEST && -x $DEST && ! -L $DEST ]] || return 1
+  {
+    IFS= read -r commit &&
+    IFS= read -r destination &&
+    IFS= read -r digest
+  } < "$STAMP" || return 1
+  [[ $commit == "$HEAD_SHA" && $destination == "$DEST" && -n $digest ]] || return 1
+  actual=$(sha256_of "$DEST") || return 1
+  [[ ${actual%% *} == "$digest" ]]
+}
+
+stamp_installation() {
+  local digest
+  digest=$(sha256_of "$DEST") || return 1
+  printf '%s\n' "$HEAD_SHA" "$DEST" "${digest%% *}" > "$STAMP"
+}
+
+# Stage beside DEST and rename over it. This keeps running executable images
+# intact and replaces an old symlink itself instead of updating its target.
+install_binary() {
+  local staged
+  [[ ! -d $DEST ]] || die "install target is a directory: $DEST"
+  $SUDO mkdir -p "${DEST%/*}"
+  staged=$($SUDO mktemp "${DEST%/*}/.herdr-install.XXXXXX") || return 1
+  if $SUDO install -m 755 "$BIN" "$staged" && $SUDO mv -f "$staged" "$DEST"; then
+    return 0
+  fi
+  $SUDO rm -f "$staged"
+  return 1
 }
 
 installed_sha() { [[ -x $DEST ]] && sha256_of "$DEST" | cut -c1-16 || echo "-"; }
@@ -697,7 +731,7 @@ if [[ $MODE == status ]]; then
   if [[ -d $SRC/.git ]]; then
     info "local HEAD" "$(git -C "$SRC" rev-parse --short HEAD) $(git -C "$SRC" log --format=%s -1)"
     info "remote HEAD" "$(git -C "$SRC" ls-remote --exit-code --heads origin "refs/heads/$BRANCH" 2>/dev/null | cut -c1-7 || echo unavailable)"
-    info "installed from" "$(cut -c1-7 "$STAMP" 2>/dev/null || echo 'never')"
+    info "installed from" "$(head -1 "$STAMP" 2>/dev/null | cut -c1-7 || echo 'never')"
     info "artifacts" "$([[ -d $SRC/target ]] && echo "present ($(du -sh "$SRC" 2>/dev/null | cut -f1))" || echo "cleaned ($(du -sh "$SRC" 2>/dev/null | cut -f1))")"
   else
     info "source" "not cloned yet"
@@ -722,7 +756,7 @@ info "zig (from tree)" "$ZIG_VERSION"
 # Nothing to do at all? Artifacts are deleted after install, so the question is
 # not "is there a built binary" but "is the INSTALLED one from this commit".
 if [[ $MODE == install ]] && (( ! FORCE )) &&
-   [[ -x $DEST && $(cat "$STAMP" 2>/dev/null) == "$HEAD_SHA" ]]; then
+   installation_is_current; then
   step "Already current"
   info "installed" "$("$DEST" --version 2>&1 | head -1)"
   info "from commit" "$(echo "$HEAD_SHA" | cut -c1-7)"
@@ -818,14 +852,11 @@ if pkg_installed; then
 else
   info "$(pkg_label)" "already absent"
 fi
-# Split out of a single `install -Dm755`: BSD install has no -D, and wants the
-# mode as a separate argument.
-$SUDO mkdir -p "${DEST%/*}"
-$SUDO install -m 755 "$BIN" "$DEST"
+install_binary
 
 # Stamped only after the binary is in place, so an aborted install never claims
 # to be current.
-printf '%s\n' "$HEAD_SHA" > "$STAMP"
+stamp_installation
 
 step "Verifying"
 hash -r 2>/dev/null || true

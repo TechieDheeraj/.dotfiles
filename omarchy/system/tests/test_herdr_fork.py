@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Offline CLI/handoff regression tests. Never build, install, or contact Herdr.
+"""Offline CLI/handoff regression tests. Never build, install, or contact real Herdr.
 
 Run: python3 -m unittest discover -s omarchy/system/tests -v
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -84,6 +86,14 @@ class HandoffTests(unittest.TestCase):
         self.tools = self.root / "tools"
         self.tools.mkdir()
         (self.tools / "python3").symlink_to(sys.executable)
+        # Exercise both platform branches without depending on host hash tools.
+        for name in ("sha256sum", "shasum"):
+            helper = self.tools / name
+            helper.write_text("#!" + sys.executable + "\n"
+                "import hashlib, pathlib, sys\n"
+                "p = pathlib.Path(sys.argv[-1])\n"
+                "print(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + str(p))\n")
+            helper.chmod(0o755)
         self.log = self.root / "calls.jsonl"
         self.env = dict(os.environ)
         for key in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH",
@@ -123,6 +133,111 @@ class HandoffTests(unittest.TestCase):
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_linux_default_is_user_bin_without_sudo_for_missing_directory(self):
+        result = self.run_script([], os_name="Linux", env={"HERDR_INSTALL_DIR": ""},
+            tail='printf "%s\\n%s\\n" "$DEST" "$SUDO"\n')
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.splitlines(),
+                         [str(Path(self.env["HOME"]) / ".local/bin/herdr"), ""])
+        self.assertEqual(self.calls(), [])
+
+    def test_linux_explicit_install_directory_still_wins(self):
+        result = self.run_script([], os_name="Linux", tail='printf "%s\\n" "$DEST"\n')
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.strip(), str(self.bin / "herdr"))
+
+    def test_macos_default_still_follows_path_order(self):
+        local = str(Path(self.env["HOME"]) / ".local/bin")
+        for ordered, expected in [
+            (local + ":/usr/local/bin", local),
+            ("/usr/local/bin:" + local, "/usr/local/bin"),
+        ]:
+            result = self.run_script([], os_name="Darwin", env={
+                "HERDR_INSTALL_DIR": "",
+                "PATH": str(self.tools) + ":" + ordered + ":/usr/bin:/bin",
+            }, tail='printf "%s\\n" "$DEST"\n')
+            self.assert_ok(result)
+            self.assertEqual(result.stdout.strip(), expected + "/herdr")
+
+    def test_install_stamp_checks_both_destination_and_binary_contents(self):
+        source = Path(self.env["TEST_SOURCE"])
+        source.mkdir()
+        tail = r'''
+STAMP="$SRC/.installed-from"
+HEAD_SHA=test-head
+stamp_installation
+installation_is_current || exit 90
+cp "$DEST" "$DEST.other"
+DEST="$DEST.other"
+if installation_is_current; then exit 91; fi
+DEST=${DEST%.other}
+printf '\n# replaced by another installer\n' >> "$DEST"
+if installation_is_current; then exit 92; fi
+'''
+        self.assert_ok(self.run_script([], tail=tail))
+
+    def test_failed_staging_preserves_existing_binary(self):
+        before = (self.bin / "herdr").read_bytes()
+        result = self.run_script([], tail='BIN="$TEST_SOURCE/missing"\ninstall_binary\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.bin / "herdr").read_bytes(), before)
+        self.assertEqual(list(self.bin.glob(".herdr-install.*")), [])
+
+    def test_linux_migrates_legacy_install_and_symlink_before_handoff(self):
+        main = SOURCE.split("# --- update + build ", 1)[1].split("\n", 1)[1]
+        driver = r'''
+check_prereqs() { :; }
+ensure_src() { HEAD_SHA=test-head; }
+read_toolchains() { RUST=test; ZIG_VERSION=test; }
+resolve_zig() { :; }
+mise() {
+  if [[ $1 == x ]]; then
+    mkdir -p "${BIN%/*}"
+    cp "$TEST_NEW_BINARY" "$BIN"
+  fi
+}
+pkg_installed() { return 1; }
+pgrep() { return 1; }
+''' + main
+        new_binary = self.bin / "herdr"
+        for scenario in ("legacy", "symlink", "previous_destination"):
+            with self.subTest(scenario=scenario):
+                home = self.root / scenario / "home"
+                destination = home / ".local/bin/herdr"
+                destination.parent.mkdir(parents=True)
+                old_system = self.root / scenario / "system-herdr"
+                shutil.copy2(new_binary, old_system)
+                old_system.write_text(old_system.read_text() + "\n# obsolete copy\n")
+                if scenario == "symlink":
+                    destination.symlink_to(old_system)
+                else:
+                    shutil.copy2(old_system, destination)
+                original_system = old_system.read_bytes()
+                source = home / ".local/src/herdr-fork"
+                source.mkdir(parents=True)
+                stamp = source / ".installed-from"
+                stamp.write_text("test-head\n")
+                if scenario == "previous_destination":
+                    stamp.write_text("test-head\n" + str(old_system) + "\n" +
+                                     hashlib.sha256(original_system).hexdigest() + "\n")
+                env = {"HOME": str(home), "HERDR_INSTALL_DIR": "",
+                       "TEST_SOURCE": str(source), "TEST_NEW_BINARY": str(new_binary),
+                       "PATH": str(destination.parent) + ":" + self.env["PATH"]}
+                args = ["--handoff", "--session", "default", "--keep-build"]
+                result = self.run_script(args, env=env, os_name="Linux", tail=driver)
+                self.assert_ok(result)
+                self.assertNotIn("Already current", result.stdout)
+                self.assertFalse(destination.is_symlink())
+                self.assertEqual(destination.read_bytes(), new_binary.read_bytes())
+                self.assertEqual(old_system.read_bytes(), original_system)
+                self.assertIn(str(destination), self.handoffs()[-1]["args"])
+                self.assertEqual(stamp.read_text().splitlines(), ["test-head", str(destination),
+                    hashlib.sha256(new_binary.read_bytes()).hexdigest()])
+                again = self.run_script(args, env=env, os_name="Linux", tail=driver)
+                self.assert_ok(again)
+                self.assertIn("Already current", again.stdout)
+                self.assertNotIn("Building (release)", again.stdout)
 
     def test_bash_history_installer_runs_from_selected_source(self):
         source = self.root / "source with spaces"
@@ -347,6 +462,8 @@ class HandoffTests(unittest.TestCase):
         tail = r'''
 SRC=$TEST_SOURCE
 STAMP="$SRC/.installed-from"
+HEAD_SHA=test-head
+stamp_installation
 check_prereqs() { :; }
 ensure_src() { HEAD_SHA=test-head; }
 read_toolchains() { RUST=test; ZIG_VERSION=test; }
@@ -426,7 +543,9 @@ pgrep() { return 1; }
             self.assertEqual(git(src, "rev-parse", "HEAD"), sha)
             self.assertEqual(git(src, "rev-parse", "refs/remotes/origin/" + branch), sha)
             self.assertEqual(Path(str(binary) + ".built-from").read_text().strip(), sha)
-            self.assertEqual((src / ".installed-from").read_text().strip(), sha)
+            self.assertEqual((src / ".installed-from").read_text().splitlines(),
+                [sha, str(self.bin / "herdr"),
+                 hashlib.sha256((self.bin / "herdr").read_bytes()).hexdigest()])
             self.assertTrue((self.bin / "herdr").read_text().endswith("# fixture build " + sha + "\n"))
             self.assertIn("Building (release)", result.stdout)
             self.assertEqual(self.handoffs()[-1]["target"], "coding_agents")
